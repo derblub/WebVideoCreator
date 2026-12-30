@@ -12,7 +12,7 @@ import logger from "../lib/logger.js";
 import util from "../lib/util.js";
 import poolReady from "../lib/pool-ready.js";
 import within, { WithinTimeoutError } from "../lib/within.js";
-import { killBrowserProcess, browserProcessExit, killOnExit } from "../lib/browser-process.js";
+import { killBrowserProcess, browserProcessExit, atExit, killOnExit } from "../lib/browser-process.js";
 import { createBrowserProfile, removeBrowserProfile } from "../lib/browser-profile.js";
 
 // 浏览器计数
@@ -155,6 +155,7 @@ export default class Browser {
             // be waited for without end. The signal kills the process.
             const launchTimeout = _.defaultTo(globalConfig.browserLaunchTimeout, 30000);
             const abort = new AbortController();
+            const startEnded = atExit(() => abort.abort());
             this.target = await within(puppeteer.launch({
                 signal: abort.signal,
                 // BeginFrameControl必需处于无头模式下可用，新无头"new"暂时不可用，请关注进展：https://bugs.chromium.org/p/chromium/issues/detail?id=1480747
@@ -180,11 +181,13 @@ export default class Browser {
             }), launchTimeout, `Browser ${this.id} did not start`).catch(async err => {
                 // At once: after a failed start puppeteer gives Chrome 5 s, in which it would write its profile again
                 abort.abort();
+                startEnded();
                 await this.#removeProfile();
                 throw err;
             });
             this.#process = this.target.process();
             killOnExit(this.#process);
+            startEnded();
             // 浏览器关闭时自动处理
             // Chrome exited or crashed: close() also fails the captures that run on this browser's pages
             this.target.once("disconnected", () => {
