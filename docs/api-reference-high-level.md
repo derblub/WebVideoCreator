@@ -88,6 +88,26 @@
             <td>浏览器协议通信超时时间（毫秒），设置CDP协议通信超时时间</td>
         </tr>
         <tr>
+            <td>browserCloseTimeout</td>
+            <td>number</td>
+            <td>Longest wait (ms, default 10000) for Chrome to close or a page to be reset or closed; after it Chrome is killed (SIGKILL) and leaves the pool</td>
+        </tr>
+        <tr>
+            <td>browserAcquireTimeout</td>
+            <td>number</td>
+            <td>Longest wait (ms, default 60000, 0 = no limit) for a free browser and, separately, for a page in it; raise it when more renders than numBrowserMax x numPageMax are queued through the pool</td>
+        </tr>
+        <tr>
+            <td>browserHealthTimeout</td>
+            <td>number</td>
+            <td>Longest wait (ms, default 15000) for an idle Chrome to answer before a render gets it; after it Chrome is killed and replaced</td>
+        </tr>
+        <tr>
+            <td>browserIdleTimeout</td>
+            <td>number</td>
+            <td>Idle time (ms, default 300000, 0 = never) after which a Chrome above numBrowserMin is closed</td>
+        </tr>
+        <tr>
             <td>allowUnsafeContext</td>
             <td>boolean</td>
             <td>默认禁用，开启后能够导航到不安全的URL，但由于不安全上下文限制，将无法在页面中使用动态图像和内嵌视频</td>

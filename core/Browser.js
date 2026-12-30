@@ -11,6 +11,9 @@ import installBrowser from "../lib/install-browser.js";
 import logger from "../lib/logger.js";
 import util from "../lib/util.js";
 import poolReady from "../lib/pool-ready.js";
+import within, { WithinTimeoutError } from "../lib/within.js";
+import { killBrowserProcess, browserProcessExit } from "../lib/browser-process.js";
+import { createBrowserProfile, removeBrowserProfile } from "../lib/browser-profile.js";
 
 // 浏览器计数
 let browserIndex = 1;
@@ -74,6 +77,12 @@ export default class Browser {
     #launchCallbacks = [];
     /** @type {Set<Page>} - Open pages of this browser, idle or handed out to a render */
     #pages = new Set();
+    /** @type {import("child_process").ChildProcess} - Chrome's process, also after the browser closed */
+    #process = null;
+    /** @type {string} - Profile directory of this Chrome */
+    #profile = null;
+    /** @type {Error} - Why Chrome was killed */
+    #killReason = null;
     /** @type {boolean} - 是否初始页面 */
     #firstPage = true;
     /** @type {AsyncLock} - 异步锁 */
@@ -141,6 +150,7 @@ export default class Browser {
             else
                 ({ executablePath } = await installBrowser());
             // 启动浏览器
+            this.#profile = await createBrowserProfile();
             this.target = await puppeteer.launch({
                 // BeginFrameControl必需处于无头模式下可用，新无头"new"暂时不可用，请关注进展：https://bugs.chromium.org/p/chromium/issues/detail?id=1480747
                 // puppeteer-core >= 22 maps `true` to the new headless mode (--headless=new); "shell" keeps the
@@ -159,14 +169,18 @@ export default class Browser {
                 // 协议超时时间（毫秒）
                 protocolTimeout: _.defaultTo(globalConfig.browserProtocolTimeout, 180000),
                 // 用户目录路径
-                userDataDir: "tmp/browser",
+                userDataDir: this.#profile,
                 // 浏览器启动参数
                 args: this.#generateArgs()
+            }).catch(async err => {
+                await this.#removeProfile();
+                throw err;
             });
+            this.#process = this.target.process();
             // 浏览器关闭时自动处理
             // Chrome exited or crashed: close() also fails the captures that run on this browser's pages
             this.target.once("disconnected", () => {
-                this.close(new Error(`Browser ${this.id} disconnected: Chrome exited or crashed`))
+                this.close(this.#killReason || new Error(`Browser ${this.id} disconnected: Chrome exited or crashed`))
                     .catch(err => logger.error(`Browser ${this.id} close error:`, err));
             });
             // 创建页面池
@@ -174,14 +188,16 @@ export default class Browser {
             // 预热页面池
             try {
                 await this.#warmupPagePool();
+                if (!this.target || this.isClosed())
+                    throw this.#killReason || new Error(`Browser ${this.id} closed during its start`);
             }
             catch (err) {
                 // The first page failed: end this Chrome and fail the browser create, so the resource pool
                 // hands the error to the waiting render and starts a new browser for the next one. Chrome is
                 // killed first: a graceful close of this browser can hang (--single-process); close() then
                 // only empties the page pool.
-                this.target.process()?.kill("SIGKILL");
-                await this.close().catch(closeErr => logger.error(`Browser ${this.id} close error:`, closeErr));
+                this.kill(err);
+                await this.close(err).catch(closeErr => logger.error(`Browser ${this.id} close error:`, closeErr));
                 throw err;
             }
             // 启动回调
@@ -210,7 +226,7 @@ export default class Browser {
             const client = this.#pagePool._waitingClientsQueue.dequeue();
             if (client) return client.reject(error);
             // The pool refills to its minimum after pages are destroyed; that fails once the browser is closing
-            if (!this.isClosed())
+            if (this.#isUsable())
                 logger.error(error);
         });
     }
@@ -227,10 +243,28 @@ export default class Browser {
     /**
      * 获取可用页面资源
      * 
+     * Bounded by browserAcquireTimeout: a Chrome that delivers no page by then is killed.
+     * 
      * @returns {Page} - 页面资源
      */
     async acquirePage() {
-        return await this.#pagePool.acquire();
+        const acquiring = this.#pagePool.acquire();
+        try {
+            return await within(acquiring, globalConfig.browserAcquireTimeout, `Browser ${this.id} delivered no page`);
+        }
+        catch (err) {
+            if (err instanceof WithinTimeoutError) {
+                // A page that is delivered after all belongs to nobody
+                acquiring.then(page => page.close(err)).catch(() => {});
+                this.kill(err);
+            }
+            // Without any page it is of no use to the next render either
+            else if (this.#pages.size == 0 && this.isReady()) {
+                this.#setState(Browser.STATE.UNAVAILABLED);
+                this.close(err).catch(closeErr => logger.error(`Browser ${this.id} close error:`, closeErr));
+            }
+            throw err;
+        }
     }
 
     /**
@@ -240,14 +274,21 @@ export default class Browser {
      */
     async #createPage() {
         // Do not open new tabs while or after closing (target is null then and would wait for a launch forever)
-        if (this.isClosed())
+        if (!this.#isUsable())
             throw new Error(`Browser ${this.id} is closed`);
         if (!this.target)
             await new Promise(resolve => this.#launchCallbacks.push(resolve));
         const page = new Page(this, { ...this.pageOptions, _firstPage: this.firstPage });
-        await page.init();
+        try {
+            await within(page.init(), globalConfig.browserAcquireTimeout, `Page ${page.id} was not set up`);
+        }
+        catch (err) {
+            if (err instanceof WithinTimeoutError)
+                this.kill(err);
+            throw err;
+        }
         // The browser may have closed while the page was set up: close() could not reach this page yet
-        if (this.isClosed()) {
+        if (!this.#isUsable()) {
             await page.close().catch(err => logger.error(`Page ${page.id} close error:`, err));
             throw new Error(`Browser ${this.id} is closed`);
         }
@@ -262,19 +303,30 @@ export default class Browser {
      */
     async releasePage(page) {
         await this.#pagePool.release(page);
+        this.parent.pageFreed(this);
     }
 
     /**
      * 销毁页面资源
      * 
+     * A browser for one page (numPageMax 1) retires with it: a render that had to be broken off leaves nothing to
+     * the next one, and Chrome in single-process mode need not open another tab.
+     * 
      * @param {Page} page - 页面资源
      */
     async destoryPage(page) {
         this.#pages.delete(page);
+        if (this.numPageMax == 1 && this.isReady()) {
+            // Before the pool bookkeeping below, which would refill the page pool of a usable browser
+            this.#setState(Browser.STATE.UNAVAILABLED);
+            // Not awaited: close() waits for the pages, one of which may be the caller
+            this.close().catch(err => logger.error(`Browser ${this.id} close error:`, err));
+        }
         // generic-pool only destroys borrowed resources; an idle page that closed is evicted by
         // testOnBorrow (validate) on the next acquire
         if (this.#pagePool.isBorrowedResource(page))
             await this.#pagePool.destroy(page);
+        this.parent.pageFreed(this);
     }
 
     /**
@@ -284,9 +336,61 @@ export default class Browser {
         await this.#asyncLock.acquire("release", async () => {
             // 通知浏览器资源池释放资源
             await this.parent.releaseBrowser(this);
-            // 设置浏览器状态为已就绪
-            this.#setState(Browser.STATE.READY);
         });
+    }
+
+    /**
+     * Whether Chrome still answers. A Chrome that is stopped or deadlocked keeps its connection open, so only an
+     * answer proves that it works. One that does not answer within browserHealthTimeout is killed.
+     * 
+     * @returns {Promise<boolean>} - never rejects
+     */
+    async isHealthy() {
+        const target = this.target;
+        if (!this.isReady() || !target || !target.connected)
+            return false;
+        try {
+            await within(this.#roundTrip(target), globalConfig.browserHealthTimeout, `Browser ${this.id} did not answer`);
+            return this.isReady();
+        }
+        catch (err) {
+            this.kill(err);
+            return false;
+        }
+    }
+
+    /**
+     * Sends Chrome a command that only a working Chrome answers.
+     * 
+     * Not target.version(): puppeteer keeps its first answer and never asks again.
+     * 
+     * @param {_Browser} target - Chrome
+     */
+    async #roundTrip(target) {
+        const page = [...this.#pages].find(page => page.isReady());
+        // An idle page also proves its renderer. One that a render uses may be busy for a good reason.
+        if (page && this.#pagePool.borrowed == 0)
+            return await page.target.evaluate(() => true);
+        const session = await target.target().createCDPSession();
+        await session.detach();
+    }
+
+    /**
+     * Kills Chrome at once, for a Chrome that no longer answers.
+     * 
+     * Takes no lock and waits for nothing, so it also works while another operation of this browser hangs. The
+     * connection ends with the process: everything still waiting for Chrome rejects, and the "disconnected" handler
+     * closes this browser with the reason, which fails the captures on its pages and takes it out of the pool.
+     * 
+     * @param {Error} reason - Why; a running capture fails with it
+     */
+    kill(reason) {
+        if (this.#killReason)
+            return;
+        this.#killReason = reason;
+        this.#setState(Browser.STATE.UNAVAILABLED);
+        if (killBrowserProcess(this.#process))
+            logger.error(`Browser ${this.id} killed:`, reason);
     }
 
     /**
@@ -296,6 +400,9 @@ export default class Browser {
      * page pool's clear(), and puppeteer emits no close event for the pages of a browser that disconnected: without
      * this a capture on such a page would wait forever for a browser that is gone.
      * 
+     * Bounded: a Chrome that has not closed within browserCloseTimeout is killed. Resolves when the process has
+     * exited and its profile is removed.
+     * 
      * @param {Error} [reason] - Why the browser closes; a running capture fails with it
      */
     async close(reason) {
@@ -304,25 +411,63 @@ export default class Browser {
                 return;
             // 设置浏览器状态为已关闭
             this.#setState(Browser.STATE.CLOSED);
+            // 通知浏览器资源池销毁资源
+            // First, so that a waiting render gets a new browser now and not after this one has ended
+            await this.parent.destoryBrowser(this)
+                .catch(err => logger.error(`Browser ${this.id} pool error:`, err));
+            const target = this.target;
+            this.target = null;
             try {
-                const pages = [...this.#pages];
-                this.#pages.clear();
-                await Promise.all(pages.map(page => page.close(reason)
-                    .catch(err => logger.error(`Page ${page.id} close error:`, err))));
-                // 清除页面池资源
-                await this.#pagePool.clear();
-                // 通知浏览器资源池销毁资源
-                await this.parent.destoryBrowser(this);
+                await within(this.#closeTarget(target, reason), globalConfig.browserCloseTimeout, `Browser ${this.id} did not close`);
             }
-            finally {
-                // Close Chrome even if the pool bookkeeping above fails, so no browser process is left behind.
-                // puppeteer-core >= 22 has no Browser.isClosed(); `connected` is false once the browser is gone.
-                const target = this.target;
-                this.target = null;
-                if (target && target.connected)
-                    await target.close().catch(err => logger.error(`Browser ${this.id} target close error:`, err));
+            catch (err) {
+                if (!(err instanceof WithinTimeoutError) && !this.#killReason)
+                    logger.error(`Browser ${this.id} close error:`, err);
+                // Whatever went wrong, no Chrome is left behind
+                this.kill(err);
             }
+            await this.#removeProfile();
         });
+    }
+
+    /**
+     * Closes the pages, the page pool and Chrome itself.
+     * 
+     * @param {_Browser} [target] - Chrome
+     * @param {Error} [reason] - Why the browser closes
+     */
+    async #closeTarget(target, reason) {
+        const pages = [...this.#pages];
+        this.#pages.clear();
+        await Promise.all(pages.map(page => page.close(reason)
+            .catch(err => logger.error(`Page ${page.id} close error:`, err))));
+        // 清除页面池资源
+        await this.#pagePool.clear();
+        // puppeteer-core >= 22 has no Browser.isClosed(); `connected` is false once the browser is gone.
+        if (target && target.connected)
+            await target.close();
+    }
+
+    /**
+     * Removes the profile of this Chrome once the process has exited.
+     */
+    async #removeProfile() {
+        const profile = this.#profile;
+        this.#profile = null;
+        if (!profile)
+            return;
+        await browserProcessExit(this.#process, 5000);
+        await removeBrowserProfile(profile)
+            .catch(err => logger.error(`Browser ${this.id} profile error:`, err));
+    }
+
+    /**
+     * Whether pages may still be opened: not closed, and not on the way there.
+     * 
+     * @returns {boolean}
+     */
+    #isUsable() {
+        return !this.isClosed() && !this.isUnavailabled();
     }
 
     /**
@@ -460,6 +605,9 @@ export default class Browser {
      */
     #setState(state) {
         assert(_.isSymbol(state), "state must be Symbol");
+        // Closed is final, and a browser that is being given up can only close
+        if (this.isClosed() || (this.isUnavailabled() && state != Browser.STATE.CLOSED))
+            return;
         this.state = state;
     }
 

@@ -20,6 +20,7 @@ import globalConfig from "../lib/global-config.js";
 import logger from "../lib/logger.js";
 import innerUtil from "../lib/inner-util.js";
 import util from "../lib/util.js";
+import within, { WithinTimeoutError } from "../lib/within.js";
 
 /**
  * @typedef {import('puppeteer-core').Viewport} Viewport
@@ -967,20 +968,36 @@ export default class Page extends EventEmitter {
 
     /**
      * 释放页面资源
+     * 
+     * Never rejects: the caller has given the page up and could not clean up after it. A page that cannot be reset
+     * is closed instead of returned to the pool, and its Chrome is killed when it does not answer.
      */
     async release() {
         await this.#asyncLock.acquire("release", async () => {
-            // 重置页面
-            await this.reset();
-            // 通知浏览器释放页面
-            await this.parent.releasePage(this);
-            // 设置页面状态为ready
-            this.#setState(Page.STATE.READY);
+            if (this.isClosed())
+                return;
+            try {
+                // 重置页面
+                await within(this.reset(), globalConfig.browserCloseTimeout, `Page ${this.id} was not reset`);
+                // 通知浏览器释放页面
+                await this.parent.releasePage(this);
+            }
+            catch (err) {
+                // Closed meanwhile (its browser died): nothing left to do
+                if (this.isClosed())
+                    return;
+                logger.error(`Page ${this.id} release error:`, err);
+                if (err instanceof WithinTimeoutError)
+                    this.parent.kill(err);
+                await this.close(err).catch(closeErr => logger.error(`Page ${this.id} close error:`, closeErr));
+            }
         });
     }
 
     /**
      * 关闭页面
+     * 
+     * Bounded: when the tab does not close within browserCloseTimeout, Chrome is killed.
      * 
      * @param {Error} [reason] - Why the page closes (e.g. its browser disconnected); a running capture fails with it
      */
@@ -1000,8 +1017,16 @@ export default class Page extends EventEmitter {
                 // Close the tab even if the pool bookkeeping above fails; skip it once the page or browser is gone.
                 const target = this.target;
                 this.target = null;
-                if (target && !target.isClosed() && target.browser().connected)
-                    await target.close().catch(err => logger.error(`Page ${this.id} target close error:`, err));
+                if (target && !target.isClosed() && target.browser().connected) {
+                    await within(target.close(), globalConfig.browserCloseTimeout, `Page ${this.id} did not close`)
+                        .catch(err => {
+                            if (err instanceof WithinTimeoutError)
+                                this.parent.kill(err);
+                            // The browser closes at the same time (it retires with its only page): no tab is left
+                            else if (this.parent.isReady())
+                                logger.error(`Page ${this.id} target close error:`, err);
+                        });
+                }
             }
         });
     }
@@ -1055,6 +1080,9 @@ export default class Page extends EventEmitter {
      */
     #setState(state) {
         assert(_.isSymbol(state), "state must be Symbol");
+        // A closed page stays closed: a reset that was still running when the page closed must not revive it
+        if (this.isClosed())
+            return;
         this.state = state;
     }
 

@@ -9,9 +9,7 @@ import Page from "./Page.js";
 import globalConfig from "../lib/global-config.js";
 import logger from "../lib/logger.js";
 import poolReady from "../lib/pool-ready.js";
-
-// 异步锁
-const asyncLock = new AsyncLock();
+import { removeStaleBrowserProfiles } from "../lib/browser-profile.js";
 
 /**
  * 资源池
@@ -61,7 +59,10 @@ export default class ResourcePool {
     /** @type {VideoPreprocessorOptions} - 浏览器选项 */
     videoPreprocessorOptions = {};
     #warmupped = false;
-    #checkMap = {};
+    /** @type {AsyncLock} - 异步锁 (one per pool: a pool that waits for its Chrome must not hold up the others) */
+    #asyncLock = new AsyncLock();
+    /** @type {Set<Browser>} - Browsers whose pages are all in use; they stay on loan until a page is free again */
+    #saturated = new Set();
 
     /**
      * 构造函数
@@ -85,7 +86,6 @@ export default class ResourcePool {
         this.videoPreprocessorOptions = _.defaultTo(videoPreprocessorOptions, {});
         this.#videoPreprocessor = new VideoPreprocessor(this.videoPreprocessorOptions);
         this.#createBrowserPool();
-        this.#checker();
     }
 
     /**
@@ -93,8 +93,10 @@ export default class ResourcePool {
      */
     async warmup() {
         if(this.#warmupped) return;
-        await asyncLock.acquire("warmup", async () => {
+        await this.#asyncLock.acquire("warmup", async () => {
             if(this.#warmupped) return;
+            // Profiles that a crashed process left behind; nothing waits for it
+            removeStaleBrowserProfiles().catch(err => logger.error("Browser profile cleanup error:", err));
             this.#browserPool.start();
             try {
                 // Fails with the create error of the first browser instead of waiting forever (lib/pool-ready.js)
@@ -115,13 +117,21 @@ export default class ResourcePool {
         this.#browserPool = genericPool.createPool({
             create: this.#createBrowser.bind(this),
             destroy: async target => target.close(),
-            // An idle browser whose Chrome is gone is evicted on the next acquire
-            validate: target => target.isReady() && !!target.target && target.target.connected
+            // An idle browser whose Chrome is gone or no longer answers is replaced on the next acquire
+            validate: target => target.isHealthy()
         }, {
             max: this.numBrowserMax,
             min: this.numBrowserMin,
             testOnBorrow: true,
-            autostart: false
+            autostart: false,
+            acquireTimeoutMillis: globalConfig.browserAcquireTimeout,
+            // Browsers above the minimum close after browserIdleTimeout. Last in, first out: otherwise the renders
+            // would take turns on all of them and none would ever be idle for long.
+            fifo: false,
+            softIdleTimeoutMillis: globalConfig.browserIdleTimeout,
+            evictionRunIntervalMillis: globalConfig.browserIdleTimeout > 0 ? Math.min(globalConfig.browserIdleTimeout, 60000) : 0,
+            // generic-pool's second limit ignores the minimum (default 30 s)
+            idleTimeoutMillis: Infinity
         });
         this.#browserPool.on('factoryCreateError', (error) => {
             const client = this.#browserPool._waitingClientsQueue.dequeue();
@@ -136,28 +146,49 @@ export default class ResourcePool {
      * @returns {Page}
      */
     async acquirePage() {
+        // With one page per browser there is nothing to share, so nobody waits for the browser start of another render
+        if (_.defaultTo(this.browserOptions.numPageMax, globalConfig.numPageMax) == 1)
+            return await this.#acquirePage();
         // 使用异步锁解决重入
-        return await asyncLock.acquire("acquirePage", async () => {
-            // 获取可用的浏览器资源
-            const browser = await this.acquireBrowser();
+        return await this.#asyncLock.acquire("acquirePage", () => this.#acquirePage());
+    }
+
+    /**
+     * Takes a page from a browser and gives the browser back, at once or as soon as one of its pages is free.
+     * 
+     * @returns {Page}
+     */
+    async #acquirePage() {
+        // 获取可用的浏览器资源
+        const browser = await this.acquireBrowser();
+        let page;
+        try {
             // 从浏览器获取可用的页面资源
-            const page = await browser.acquirePage();
-            // 如果浏览器页面池未饱和则释放浏览器资源供下一次获取
-            if (!browser.isBusy())
-                await browser.release();
-            // 如果已饱和加入检查列表等待未饱和时释放浏览器资源
-            else if (!this.#checkMap[browser.id]) {
-                this.#checkMap[browser.id] = () => {
-                    if (!browser.isBusy()) {
-                        browser.release();
-                        return true;
-                    }
-                    return false;
-                };
-            }
-            // 返回可用页面资源
-            return page;
-        });
+            page = await browser.acquirePage();
+        }
+        finally {
+            // 如果浏览器页面池未饱和则释放浏览器资源供下一次获取，否则等待未饱和时释放
+            // Also after a failure: a browser that stayed on loan would be lost to the pool
+            this.#saturated.add(browser);
+            this.pageFreed(browser);
+        }
+        // 返回可用页面资源
+        return page;
+    }
+
+    /**
+     * Gives a browser back to the pool when it has a page to spare (again). Called by the browser whenever one of its
+     * pages was released or closed.
+     * 
+     * @param {Browser} browser - 浏览器资源
+     */
+    pageFreed(browser) {
+        if (!this.#saturated.has(browser) || (browser.isReady() && browser.isBusy()))
+            return;
+        this.#saturated.delete(browser);
+        // A browser that is closing (or was killed) is taken out of the pool by its close()
+        if (browser.isReady() && this.#browserPool.isBorrowedResource(browser))
+            this.releaseBrowser(browser).catch(err => logger.error(`Browser ${browser.id} release error:`, err));
     }
 
     /**
@@ -196,8 +227,7 @@ export default class ResourcePool {
      * @param {Browser} browser - 浏览器资源
      */
     async destoryBrowser(browser) {
-        if (this.#checkMap[browser.id])
-            delete this.#checkMap[browser.id];
+        this.#saturated.delete(browser);
         // generic-pool only destroys borrowed resources; an idle browser that closed is evicted by
         // testOnBorrow (validate) on the next acquire
         if (this.#browserPool.isBorrowedResource(browser))
@@ -211,20 +241,6 @@ export default class ResourcePool {
      */
     isBusy() {
         return this.#browserPool.borrowed >= this.#browserPool.max;
-    }
-
-    /**
-     * 检查器
-     */
-    #checker() {
-        (async () => {
-            for (let id in this.#checkMap) {
-                if (this.#checkMap[id]())
-                    delete this.#checkMap[id];
-            }
-        })()
-            .then(() => setTimeout(this.#checker.bind(this), 5000))
-            .catch(err => logger.error(err));
     }
 
     /**
