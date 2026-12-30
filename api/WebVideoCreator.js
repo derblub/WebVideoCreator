@@ -54,7 +54,8 @@ export default class WebVideoCreator {
      * @param {number} config.browserLaunchTimeout - 浏览器启动超时时间（毫秒），设置等待浏览器启动超时时间
      * @param {number} config.browserProtocolTimeout - 浏览器协议通信超时时间（毫秒），设置CDP协议通信超时时间
      * @param {number} config.browserCloseTimeout - Longest wait (ms) for Chrome to close or a page to be reset or closed; then Chrome is killed
-     * @param {number} config.browserAcquireTimeout - Longest wait (ms) for a free browser and for a page in it, 0 for no limit
+     * @param {number} config.browserAcquireTimeout - Longest wait (ms) for a page in a running browser, 0 for no limit; then Chrome is killed
+     * @param {number} config.browserWaitTimeout - Longest wait (ms) for a free browser, 0 (default) for no limit
      * @param {number} config.browserHealthTimeout - Longest wait (ms) for an idle Chrome to answer before a render gets it; then it is killed and replaced
      * @param {number} config.browserIdleTimeout - Idle time (ms) after which a Chrome above numBrowserMin is closed, 0 for never
      * @param {string} config.userAgent - 访问页面时的用户UA

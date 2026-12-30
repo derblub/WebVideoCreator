@@ -90,12 +90,17 @@
         <tr>
             <td>browserCloseTimeout</td>
             <td>number</td>
-            <td>Longest wait (ms, default 10000) for Chrome to close or a page to be reset or closed; after it Chrome is killed (SIGKILL) and leaves the pool</td>
+            <td>Longest wait (ms, default 10000) for Chrome to close or a page to be reset or closed; after it Chrome is killed (SIGKILL) and leaves the pool. With numPageMax above 1 the other renders on that Chrome fail as well</td>
         </tr>
         <tr>
             <td>browserAcquireTimeout</td>
             <td>number</td>
-            <td>Longest wait (ms, default 60000, 0 = no limit) for a free browser and, separately, for a page in it; raise it when more renders than numBrowserMax x numPageMax are queued through the pool</td>
+            <td>Longest wait (ms, default 60000, 0 = no limit) for a page in a running browser; after it Chrome is killed</td>
+        </tr>
+        <tr>
+            <td>browserWaitTimeout</td>
+            <td>number</td>
+            <td>Longest wait (ms, default 0 = no limit) for a free browser when more renders than numBrowserMax x numPageMax run at once; after it the waiting render fails</td>
         </tr>
         <tr>
             <td>browserHealthTimeout</td>

@@ -12,7 +12,7 @@ import logger from "../lib/logger.js";
 import util from "../lib/util.js";
 import poolReady from "../lib/pool-ready.js";
 import within, { WithinTimeoutError } from "../lib/within.js";
-import { killBrowserProcess, browserProcessExit } from "../lib/browser-process.js";
+import { killBrowserProcess, browserProcessExit, killOnExit } from "../lib/browser-process.js";
 import { createBrowserProfile, removeBrowserProfile } from "../lib/browser-profile.js";
 
 // 浏览器计数
@@ -151,7 +151,12 @@ export default class Browser {
                 ({ executablePath } = await installBrowser());
             // 启动浏览器
             this.#profile = await createBrowserProfile();
-            this.target = await puppeteer.launch({
+            // puppeteer's own timeout covers only parts of the start: a Chrome that freezes while puppeteer connects would
+            // be waited for without end. The signal kills the process.
+            const launchTimeout = _.defaultTo(globalConfig.browserLaunchTimeout, 30000);
+            const abort = new AbortController();
+            this.target = await within(puppeteer.launch({
+                signal: abort.signal,
                 // BeginFrameControl必需处于无头模式下可用，新无头"new"暂时不可用，请关注进展：https://bugs.chromium.org/p/chromium/issues/detail?id=1480747
                 // puppeteer-core >= 22 maps `true` to the new headless mode (--headless=new); "shell" keeps the
                 // old headless mode (--headless) that HeadlessExperimental.beginFrame requires.
@@ -161,7 +166,7 @@ export default class Browser {
                 // 忽略HTTPS错误 (puppeteer-core >= 22 renamed ignoreHTTPSErrors to acceptInsecureCerts)
                 acceptInsecureCerts: true,
                 // 浏览器启动超时时间（毫秒）
-                timeout: _.defaultTo(globalConfig.browserLaunchTimeout, 30000),
+                timeout: launchTimeout,
                 // 是否输出调试信息到控制台
                 dumpio: _.defaultTo(globalConfig.browserDebug, false),
                 // 是否使用管道通信
@@ -172,11 +177,14 @@ export default class Browser {
                 userDataDir: this.#profile,
                 // 浏览器启动参数
                 args: this.#generateArgs()
-            }).catch(async err => {
+            }), launchTimeout, `Browser ${this.id} did not start`).catch(async err => {
+                // At once: after a failed start puppeteer gives Chrome 5 s, in which it would write its profile again
+                abort.abort();
                 await this.#removeProfile();
                 throw err;
             });
             this.#process = this.target.process();
+            killOnExit(this.#process);
             // 浏览器关闭时自动处理
             // Chrome exited or crashed: close() also fails the captures that run on this browser's pages
             this.target.once("disconnected", () => {

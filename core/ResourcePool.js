@@ -124,7 +124,7 @@ export default class ResourcePool {
             min: this.numBrowserMin,
             testOnBorrow: true,
             autostart: false,
-            acquireTimeoutMillis: globalConfig.browserAcquireTimeout,
+            acquireTimeoutMillis: globalConfig.browserWaitTimeout,
             // Browsers above the minimum close after browserIdleTimeout. Last in, first out: otherwise the renders
             // would take turns on all of them and none would ever be idle for long.
             fifo: false,
